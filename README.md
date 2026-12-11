@@ -313,7 +313,7 @@ image = dwdmap.get_germany(
 
 All map images are requested through `fetch_wms_image(url)`, which you can also use for your own WMS requests to `dwdmap.WMS_URL`. It shares one HTTP session (with the User-Agent `dwdmap.USER_AGENT`) and has a timeout of `dwdmap.WMS_TIMEOUT` seconds.
 
-- Redirects are not followed. maps.dwd.de sometimes redirects requests to brz-maps.dwd.de, which offers fewer layers and a TLS setup that Python rejects. The request is repeated against maps.dwd.de instead; if the redirects persist, `WMSRedirectError` (a `ConnectionError`) is raised.
+- Redirects are not followed. maps.dwd.de sometimes redirects requests to brz-maps.dwd.de, which offers fewer layers and a TLS setup that Python rejects. The request is not repeated either, `WMSRedirectError` (a `ConnectionError`) is raised; request the map again later.
 - If the server answers with a WMS error, `WMSServiceException` (a `TypeError`) is raised. Its `code` tells the cause, e.g. `WMSServiceException.INVALID_DIMENSION_VALUE` if the requested time is not published (yet) and `WMSServiceException.LAYER_NOT_DEFINED` if the server does not know a layer.
 
 ### Image loop

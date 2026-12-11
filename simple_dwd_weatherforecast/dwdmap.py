@@ -2,7 +2,6 @@ from typing import Iterable
 import logging
 import re
 import threading
-import time
 import requests
 from requests.adapters import HTTPAdapter
 import math
@@ -27,13 +26,6 @@ WMS_URL = "https://maps.dwd.de/geoserver/dwd/wms"
 # The DWD WMS can be slow under load, a single map often needs more than 10 s.
 WMS_TIMEOUT = 25
 
-# maps.dwd.de sometimes answers with a redirect to another host (e.g.
-# brz-maps.dwd.de). That host does not offer all layers and only supports a TLS
-# setup that Python rejects, so the redirect is not followed. The request is
-# repeated against maps.dwd.de instead.
-WMS_REDIRECT_RETRIES = 2
-WMS_REDIRECT_RETRY_DELAY = 1.0
-
 USER_AGENT = (
     "simple_dwd_weatherforecast (+https://github.com/FL550/simple_dwd_weatherforecast)"
 )
@@ -47,7 +39,7 @@ _session_lock = threading.Lock()
 
 
 class WMSRedirectError(ConnectionError):
-    """The WMS kept redirecting the request to another host."""
+    """The WMS redirected the request to another host."""
 
     def __init__(self, url: str, location: str):
         super().__init__(
@@ -109,26 +101,25 @@ def _parse_service_exception(content: bytes) -> tuple[str | None, str] | None:
 def fetch_wms_image(url: str, timeout: float = WMS_TIMEOUT) -> ImageFile.ImageFile:
     """Request an image from the DWD WMS and return it.
 
-    Raises WMSRedirectError if maps.dwd.de keeps redirecting the request,
+    maps.dwd.de sometimes answers with a redirect to another host (e.g.
+    brz-maps.dwd.de). That host does not offer all layers and only supports a TLS
+    setup that Python rejects, so the redirect is not followed. The request is not
+    repeated either: callers request their maps again a few minutes later anyway,
+    and a repetition would only add load while the server is redirecting.
+
+    Raises WMSRedirectError if maps.dwd.de redirects the request,
     ConnectionError for any other HTTP error, WMSServiceException if the WMS
     answers with a ServiceExceptionReport, TypeError for any other content type
     and RuntimeError if the image cannot be read. Errors of the connection itself
     are raised by requests.
     """
-    session = _get_session()
-    for attempt in range(WMS_REDIRECT_RETRIES + 1):
-        response = session.get(url, timeout=timeout, allow_redirects=False)
-        if not response.is_redirect:
-            break
+    response = _get_session().get(url, timeout=timeout, allow_redirects=False)
+    if response.is_redirect:
         location = response.headers.get("location", "")
         _LOGGER.debug(
-            "DWD map server redirected to %s (attempt %d)",
+            "DWD map server redirected to %s",
             urlsplit(location).hostname or location,
-            attempt + 1,
         )
-        if attempt < WMS_REDIRECT_RETRIES:
-            time.sleep(WMS_REDIRECT_RETRY_DELAY * (attempt + 1))
-    else:
         raise WMSRedirectError(url, location)
 
     if response.status_code != 200:

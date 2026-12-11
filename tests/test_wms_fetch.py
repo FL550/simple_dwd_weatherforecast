@@ -40,10 +40,9 @@ def _service_exception(code: str, locator: str, text: str) -> bytes:
     )
 
 
-@patch("simple_dwd_weatherforecast.dwdmap.time.sleep")
 @patch("simple_dwd_weatherforecast.dwdmap._get_session")
 class FetchWmsImageTestCase(unittest.TestCase):
-    def test_returns_image(self, get_session, _sleep):
+    def test_returns_image(self, get_session):
         session = get_session.return_value
         session.get.return_value = _response(content=_png())
 
@@ -54,23 +53,7 @@ class FetchWmsImageTestCase(unittest.TestCase):
             URL, timeout=dwdmap.WMS_TIMEOUT, allow_redirects=False
         )
 
-    def test_does_not_follow_redirect_and_retries(self, get_session, sleep):
-        session = get_session.return_value
-        session.get.side_effect = [
-            _response(status=302, location="https://brz-maps.dwd.de/geoserver/x"),
-            _response(content=_png()),
-        ]
-
-        image = dwdmap.fetch_wms_image(URL)
-
-        self.assertEqual(image.size, (2, 2))
-        self.assertEqual(session.get.call_count, 2)
-        for call in session.get.call_args_list:
-            self.assertEqual(call.args[0], URL)
-            self.assertFalse(call.kwargs["allow_redirects"])
-        sleep.assert_called_once()
-
-    def test_raises_after_repeated_redirects(self, get_session, _sleep):
+    def test_does_not_follow_or_repeat_redirect(self, get_session):
         session = get_session.return_value
         location = "https://brz-maps.dwd.de/geoserver/x"
         session.get.return_value = _response(status=302, location=location)
@@ -80,9 +63,11 @@ class FetchWmsImageTestCase(unittest.TestCase):
 
         self.assertIsInstance(ctx.exception, ConnectionError)
         self.assertEqual(ctx.exception.location, location)
-        self.assertEqual(session.get.call_count, dwdmap.WMS_REDIRECT_RETRIES + 1)
+        session.get.assert_called_once_with(
+            URL, timeout=dwdmap.WMS_TIMEOUT, allow_redirects=False
+        )
 
-    def test_raises_connection_error_for_http_error(self, get_session, _sleep):
+    def test_raises_connection_error_for_http_error(self, get_session):
         get_session.return_value.get.return_value = _response(
             status=503, content_type="text/html"
         )
@@ -90,7 +75,7 @@ class FetchWmsImageTestCase(unittest.TestCase):
         with self.assertRaises(ConnectionError):
             dwdmap.fetch_wms_image(URL)
 
-    def test_raises_service_exception_with_code(self, get_session, _sleep):
+    def test_raises_service_exception_with_code(self, get_session):
         get_session.return_value.get.return_value = _response(
             content_type="text/xml;charset=UTF-8",
             content=_service_exception(
@@ -110,7 +95,7 @@ class FetchWmsImageTestCase(unittest.TestCase):
         # Callers that handled an unexpected content type keep working
         self.assertIsInstance(ctx.exception, TypeError)
 
-    def test_raises_service_exception_for_unknown_layer(self, get_session, _sleep):
+    def test_raises_service_exception_for_unknown_layer(self, get_session):
         get_session.return_value.get.return_value = _response(
             content_type="text/xml;charset=UTF-8",
             content=_service_exception(
@@ -125,7 +110,7 @@ class FetchWmsImageTestCase(unittest.TestCase):
             ctx.exception.code, dwdmap.WMSServiceException.LAYER_NOT_DEFINED
         )
 
-    def test_raises_type_error_for_other_content(self, get_session, _sleep):
+    def test_raises_type_error_for_other_content(self, get_session):
         get_session.return_value.get.return_value = _response(
             content_type="text/html", content=b"<html></html>"
         )
@@ -135,7 +120,7 @@ class FetchWmsImageTestCase(unittest.TestCase):
 
         self.assertNotIsInstance(ctx.exception, dwdmap.WMSServiceException)
 
-    def test_raises_runtime_error_for_broken_image(self, get_session, _sleep):
+    def test_raises_runtime_error_for_broken_image(self, get_session):
         get_session.return_value.get.return_value = _response(content=b"not a png")
 
         with self.assertRaises(RuntimeError):
