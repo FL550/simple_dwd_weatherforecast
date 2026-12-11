@@ -37,6 +37,7 @@ def png(color, size=(WIDTH, HEIGHT), mode="RGB"):
 def response(content, status=200, content_type="image/png"):
     result = MagicMock()
     result.status_code = status
+    result.is_redirect = False
     result.content = content
     result.headers = {"content-type": content_type}
     if status >= 400:
@@ -304,6 +305,10 @@ class MapWithBaseMapTestCase(unittest.TestCase):
         patcher = patch("requests.get", side_effect=self.answer)
         self.get = patcher.start()
         self.addCleanup(patcher.stop)
+        # WMS requests go through the shared session of dwdmap
+        session_patcher = patch("requests.Session.get", self.get)
+        session_patcher.start()
+        self.addCleanup(session_patcher.stop)
         self.bkg_reachable = True
 
     def answer(self, url, **_):

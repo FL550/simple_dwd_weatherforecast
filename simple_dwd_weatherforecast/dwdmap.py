@@ -1,7 +1,12 @@
 from typing import Iterable
+import logging
+import re
+import threading
 import requests
+from requests.adapters import HTTPAdapter
 import math
 from io import BytesIO
+from urllib.parse import urlsplit
 from PIL import Image, ImageFile, ImageDraw
 from enum import Enum
 from collections import deque
@@ -13,6 +18,126 @@ from simple_dwd_weatherforecast.basemap import (
     BaseMapStyle,
     get_basemap,
 )
+
+_LOGGER = logging.getLogger(__name__)
+
+WMS_URL = "https://maps.dwd.de/geoserver/dwd/wms"
+
+# The DWD WMS can be slow under load, a single map often needs more than 10 s.
+WMS_TIMEOUT = 25
+
+USER_AGENT = (
+    "simple_dwd_weatherforecast (+https://github.com/FL550/simple_dwd_weatherforecast)"
+)
+
+# Matches the ServiceException element, not the enclosing ServiceExceptionReport
+_SERVICE_EXCEPTION_CODE = re.compile(rb"<ServiceException\s[^>]*\bcode=\"([^\"]+)\"")
+_SERVICE_EXCEPTION_TEXT = re.compile(rb"<ServiceException(?:\s[^>]*)?>\s*([^<]*?)\s*<")
+
+_session: requests.Session | None = None
+_session_lock = threading.Lock()
+
+
+class WMSRedirectError(ConnectionError):
+    """The WMS redirected the request to another host."""
+
+    def __init__(self, url: str, location: str):
+        super().__init__(
+            f"DWD map server redirected the request to {location or 'an unknown location'}: {url}"
+        )
+        self.url = url
+        self.location = location
+
+
+class WMSServiceException(TypeError):
+    """The WMS answered with a ServiceExceptionReport instead of an image.
+
+    It is a TypeError because an unexpected content type was reported as one
+    before.
+    """
+
+    # The requested time is not (yet) available for the layer
+    INVALID_DIMENSION_VALUE = "InvalidDimensionValue"
+    # The server does not know the requested layer
+    LAYER_NOT_DEFINED = "LayerNotDefined"
+
+    def __init__(self, code: str | None, message: str, url: str):
+        super().__init__(
+            f"DWD map server reported {code or 'an error'}: {message} ({url})"
+        )
+        self.code = code
+        self.message = message
+        self.url = url
+
+
+def _get_session() -> requests.Session:
+    """Return the session shared by all WMS requests.
+
+    It keeps connections to the DWD open, so the parallel requests of a map loop
+    do not each need a new TLS handshake.
+    """
+    global _session
+    with _session_lock:
+        if _session is None:
+            session = requests.Session()
+            session.headers["User-Agent"] = USER_AGENT
+            session.mount("https://", HTTPAdapter(pool_maxsize=10))
+            _session = session
+        return _session
+
+
+def _parse_service_exception(content: bytes) -> tuple[str | None, str] | None:
+    """Return code and message of a WMS ServiceExceptionReport, if it is one."""
+    if b"<ServiceException" not in content:
+        return None
+    code = _SERVICE_EXCEPTION_CODE.search(content)
+    text = _SERVICE_EXCEPTION_TEXT.search(content)
+    return (
+        code.group(1).decode("utf-8", "replace") if code else None,
+        text.group(1).decode("utf-8", "replace") if text else "",
+    )
+
+
+def fetch_wms_image(url: str, timeout: float = WMS_TIMEOUT) -> ImageFile.ImageFile:
+    """Request an image from the DWD WMS and return it.
+
+    maps.dwd.de sometimes answers with a redirect to another host (e.g.
+    brz-maps.dwd.de). That host does not offer all layers and only supports a TLS
+    setup that Python rejects, so the redirect is not followed. The request is not
+    repeated either: callers request their maps again a few minutes later anyway,
+    and a repetition would only add load while the server is redirecting.
+
+    Raises WMSRedirectError if maps.dwd.de redirects the request,
+    ConnectionError for any other HTTP error, WMSServiceException if the WMS
+    answers with a ServiceExceptionReport, TypeError for any other content type
+    and RuntimeError if the image cannot be read. Errors of the connection itself
+    are raised by requests.
+    """
+    response = _get_session().get(url, timeout=timeout, allow_redirects=False)
+    if response.is_redirect:
+        location = response.headers.get("location", "")
+        _LOGGER.debug(
+            "DWD map server redirected to %s",
+            urlsplit(location).hostname or location,
+        )
+        raise WMSRedirectError(url, location)
+
+    if response.status_code != 200:
+        raise ConnectionError(
+            f"Error during image request from DWD servers (HTTP {response.status_code}): {url}"
+        )
+    content_type = response.headers.get("content-type", "")
+    if content_type != "image/png":
+        service_exception = None
+        if content_type.startswith(("text/xml", "application/vnd.ogc.se_xml")):
+            service_exception = _parse_service_exception(response.content)
+        if service_exception is not None:
+            raise WMSServiceException(*service_exception, url)
+        raise TypeError(f"Unexpected content type: {content_type}")
+    try:
+        return Image.open(BytesIO(response.content))
+    except Exception as e:
+        raise RuntimeError(f"Error during image parsing: {url}") from e
 
 
 class WeatherMapType(Enum):
@@ -221,24 +346,15 @@ def get_map(
     bgcolor = "0xFFFFFF"
     if dark_mode:
         bgcolor = "0x1C1C1C"
-    url = f"https://maps.dwd.de/geoserver/dwd/wms?service=WMS&version=1.3.0&request=GetMap&layers={layers}&bbox={miny},{minx},{maxy},{maxx}&width={image_width}&height={image_height}&srs=EPSG:4326&styles=&format=image/png&bgcolor={bgcolor}"
+    url = f"{WMS_URL}?service=WMS&version=1.3.0&request=GetMap&layers={layers}&bbox={miny},{minx},{maxy},{maxx}&width={image_width}&height={image_height}&srs=EPSG:4326&styles=&format=image/png&bgcolor={bgcolor}"
     if basemap is not None:
         url += "&transparent=true"
 
-    request = requests.get(url, stream=True)
-    if request.status_code == 200:
-        try:
-            image = Image.open(BytesIO(request.content))
-        except Exception as e:
-            raise RuntimeError(
-                f"Error during image request from DWD servers: {url}"
-            ) from e
-        if basemap is not None:
-            image, _ = put_on_basemap(image, basemap, dark_mode, basemap_blend)
-        image = draw_marker(image, ImageBoundaries(minx, maxx, miny, maxy), markers)
-        return image
-    else:
-        raise ConnectionError(f"Error during image request from DWD servers: {url}")
+    image = fetch_wms_image(url)
+    if basemap is not None:
+        image, _ = put_on_basemap(image, basemap, dark_mode, basemap_blend)
+    image = draw_marker(image, ImageBoundaries(minx, maxx, miny, maxy), markers)
+    return image
 
 
 class ImageLoop:
@@ -400,20 +516,10 @@ class ImageLoop:
         bgcolor = "0xFFFFFF"
         if self.dark_mode:
             bgcolor = "0x1C1C1C"
-        url = f"https://maps.dwd.de/geoserver/dwd/wms?service=WMS&version=1.3.0&request=GetMap&layers={layers}&bbox={self._miny},{self._minx},{self._maxy},{self._maxx}&width={self._image_width}&height={self._image_height}&srs=EPSG:4326&styles=&format=image/png&TIME={date.strftime('%Y-%m-%dT%H:%M:00.0Z')}&bgcolor={bgcolor}"
+        url = f"{WMS_URL}?service=WMS&version=1.3.0&request=GetMap&layers={layers}&bbox={self._miny},{self._minx},{self._maxy},{self._maxx}&width={self._image_width}&height={self._image_height}&srs=EPSG:4326&styles=&format=image/png&TIME={date.strftime('%Y-%m-%dT%H:%M:00.0Z')}&bgcolor={bgcolor}"
         if self._basemap is not None:
             url += "&transparent=true"
-        request = requests.get(url, stream=True)
-        if request.status_code != 200:
-            raise ConnectionError(f"Error during image request from DWD servers: {url}")
-        elif request.headers["content-type"] != "image/png":
-            raise TypeError(
-                f"Unexpected content type: {request.headers['content-type']}"
-            )
-        try:
-            image = Image.open(BytesIO(request.content))
-        except Exception as e:
-            raise RuntimeError(f"Error during image parsing: {url}") from e
+        image = fetch_wms_image(url)
         if self._basemap is not None:
             image, complete = put_on_basemap(
                 image, self._basemap, self.dark_mode, self._basemap_blend
