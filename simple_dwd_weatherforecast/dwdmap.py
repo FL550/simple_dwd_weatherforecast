@@ -1,4 +1,5 @@
 from typing import Iterable
+import html
 import logging
 import re
 import threading
@@ -33,6 +34,9 @@ USER_AGENT = (
 # Matches the ServiceException element, not the enclosing ServiceExceptionReport
 _SERVICE_EXCEPTION_CODE = re.compile(rb"<ServiceException\s[^>]*\bcode=\"([^\"]+)\"")
 _SERVICE_EXCEPTION_TEXT = re.compile(rb"<ServiceException(?:\s[^>]*)?>\s*([^<]*?)\s*<")
+
+# Link in the HTML body of a redirect page
+_REDIRECT_LINK = re.compile(rb"<a\s[^>]*href=\"([^\"]+)\"", re.IGNORECASE)
 
 _session: requests.Session | None = None
 _session_lock = threading.Lock()
@@ -86,6 +90,14 @@ def _get_session() -> requests.Session:
         return _session
 
 
+def _redirect_target(content: bytes) -> str:
+    """Return the link of a redirect page without Location header, or ''."""
+    match = _REDIRECT_LINK.search(content or b"")
+    if match is None:
+        return ""
+    return html.unescape(match.group(1).decode("utf-8", "replace"))
+
+
 def _parse_service_exception(content: bytes) -> tuple[str | None, str] | None:
     """Return code and message of a WMS ServiceExceptionReport, if it is one."""
     if b"<ServiceException" not in content:
@@ -114,8 +126,12 @@ def fetch_wms_image(url: str, timeout: float = WMS_TIMEOUT) -> ImageFile.ImageFi
     are raised by requests.
     """
     response = _get_session().get(url, timeout=timeout, allow_redirects=False)
-    if response.is_redirect:
-        location = response.headers.get("location", "")
+    # maps.dwd.de also redirects without a Location header, the target is then
+    # only in the HTML body. requests does not count that as a redirect.
+    if 300 <= response.status_code < 400:
+        location = response.headers.get("location") or _redirect_target(
+            response.content
+        )
         _LOGGER.debug(
             "DWD map server redirected to %s",
             urlsplit(location).hostname or location,
