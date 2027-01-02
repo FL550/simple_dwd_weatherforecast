@@ -85,6 +85,7 @@ class FetchWmsImageTestCase(unittest.TestCase):
             ctx.exception.location,
             "https://brz-maps.dwd.de/geoserver/dwd/wms?service=WMS&request=GetMap",
         )
+        self.assertEqual(ctx.exception.status_code, 302)
 
     def test_redirect_without_any_target(self, get_session):
         get_session.return_value.get.return_value = _response(
@@ -95,7 +96,15 @@ class FetchWmsImageTestCase(unittest.TestCase):
             dwdmap.fetch_wms_image(URL)
 
         self.assertEqual(ctx.exception.location, "")
-        self.assertIn("an unknown location", str(ctx.exception))
+        self.assertEqual(ctx.exception.status_code, 307)
+        self.assertIn("(HTTP 307) to an unknown location", str(ctx.exception))
+
+    def test_redirect_error_without_status_code(self, get_session):
+        # Callers that create the error themselves may leave the status out
+        error = dwdmap.WMSRedirectError(URL, "https://brz-maps.dwd.de/x")
+
+        self.assertIsNone(error.status_code)
+        self.assertIn("redirected the request to https://brz-maps.dwd.de/x", str(error))
 
     def test_raises_connection_error_for_http_error(self, get_session):
         get_session.return_value.get.return_value = _response(

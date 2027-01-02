@@ -45,12 +45,15 @@ _session_lock = threading.Lock()
 class WMSRedirectError(ConnectionError):
     """The WMS redirected the request to another host."""
 
-    def __init__(self, url: str, location: str):
+    def __init__(self, url: str, location: str, status_code: int | None = None):
+        status = f" (HTTP {status_code})" if status_code is not None else ""
         super().__init__(
-            f"DWD map server redirected the request to {location or 'an unknown location'}: {url}"
+            f"DWD map server redirected the request{status} to "
+            f"{location or 'an unknown location'}: {url}"
         )
         self.url = url
         self.location = location
+        self.status_code = status_code
 
 
 class WMSServiceException(TypeError):
@@ -136,7 +139,7 @@ def fetch_wms_image(url: str, timeout: float = WMS_TIMEOUT) -> ImageFile.ImageFi
             "DWD map server redirected to %s",
             urlsplit(location).hostname or location,
         )
-        raise WMSRedirectError(url, location)
+        raise WMSRedirectError(url, location, response.status_code)
 
     if response.status_code != 200:
         raise ConnectionError(
