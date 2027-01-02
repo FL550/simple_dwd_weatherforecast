@@ -67,6 +67,45 @@ class FetchWmsImageTestCase(unittest.TestCase):
             URL, timeout=dwdmap.WMS_TIMEOUT, allow_redirects=False
         )
 
+    def test_redirect_without_location_header(self, get_session):
+        # maps.dwd.de answers blocked requests like this, see issue #332 of dwd_weather
+        body = (
+            b'<html><head><title>302 Found</title></head><body><h1>Found</h1>'
+            b'<p>The document has moved <a href="https://brz-maps.dwd.de/geoserver/'
+            b'dwd/wms?service=WMS&amp;request=GetMap">here</a>.</p></body></html>'
+        )
+        get_session.return_value.get.return_value = _response(
+            status=302, content_type="text/html; charset=iso-8859-1", content=body
+        )
+
+        with self.assertRaises(dwdmap.WMSRedirectError) as ctx:
+            dwdmap.fetch_wms_image(URL)
+
+        self.assertEqual(
+            ctx.exception.location,
+            "https://brz-maps.dwd.de/geoserver/dwd/wms?service=WMS&request=GetMap",
+        )
+        self.assertEqual(ctx.exception.status_code, 302)
+
+    def test_redirect_without_any_target(self, get_session):
+        get_session.return_value.get.return_value = _response(
+            status=307, content_type="text/html"
+        )
+
+        with self.assertRaises(dwdmap.WMSRedirectError) as ctx:
+            dwdmap.fetch_wms_image(URL)
+
+        self.assertEqual(ctx.exception.location, "")
+        self.assertEqual(ctx.exception.status_code, 307)
+        self.assertIn("(HTTP 307) to an unknown location", str(ctx.exception))
+
+    def test_redirect_error_without_status_code(self, get_session):
+        # Callers that create the error themselves may leave the status out
+        error = dwdmap.WMSRedirectError(URL, "https://brz-maps.dwd.de/x")
+
+        self.assertIsNone(error.status_code)
+        self.assertIn("redirected the request to https://brz-maps.dwd.de/x", str(error))
+
     def test_raises_connection_error_for_http_error(self, get_session):
         get_session.return_value.get.return_value = _response(
             status=503, content_type="text/html"
